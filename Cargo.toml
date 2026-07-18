@@ -10,6 +10,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["network", "monitor", "terminal", "packet-capture"]
 categories = ["command-line-utilities", "network-programming"]
+repository = "https://github.com/ashkiani/netwatch-rs"
 
 [[bin]]
 name = "netwatch-rs"

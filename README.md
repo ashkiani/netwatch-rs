@@ -4,6 +4,18 @@ A cross-platform terminal dashboard for seeing the packets that enter and leave 
 
 `netwatch-rs` captures packets from the interfaces you select. It is not limited to the operating system's TCP connection table: IPv4, IPv6, TCP, UDP, ICMP, ICMPv6, ARP, other IP protocols, unknown Ethernet types, and several common capture link formats are represented. A malformed or unfamiliar packet becomes an explicit `DLT/...` or `ETH/...` row instead of disappearing silently.
 
+> [!NOTE]
+> Version 0.1.0 is the first public release. Treat it as early-stage software: review the limitations below and validate it in your environment before relying on its accounting or captures.
+
+## Downloads
+
+Prebuilt archives are published on this repository's **Releases** page:
+
+- **Windows x86-64:** extract the ZIP and keep `netwatch-rs.exe` and `netwatch-monitor.exe` together. Install the Npcap runtime separately, then run `netwatch-rs.exe`.
+- **Linux x86-64:** extract the archive, install the libpcap runtime for your distribution, grant the binary packet-capture permission, and run `netwatch-rs`.
+
+Release archives do not include Npcap or libpcap. Every release also has a `SHA256SUMS` file for verifying downloaded assets. Rust, the Npcap SDK, and development headers are needed only when building from source.
+
 ## What it does
 
 - Groups both directions of a conversation into one flow while keeping distinct local ports separate.
@@ -62,37 +74,42 @@ target\release\netwatch-rs.exe --flow-buffer-mib 2 --total-buffer-mib 512
 
 The total must be at least as large as the per-flow limit. When one flow reaches its limit, its oldest complete packets are discarded. When all buffers reach the global limit, the least-recently-updated flow buffer is evicted. Current usage and the limit are shown in the status bar; the selected flow's retained packet count and size appear in the details panel.
 
-## Requirements
+## Building from source
 
 - Rust 1.88 or newer
 - Linux: libpcap development files
 - Windows: Npcap runtime and the Npcap SDK when building locally
 - Administrator/root access or narrowly assigned packet-capture capabilities
 
-### Ubuntu or Kali
+### Ubuntu or Kali Linux
 
 Install the native dependency:
 
 ```console
 sudo apt update
-sudo apt install build-essential pkg-config libpcap-dev
+sudo apt install build-essential pkg-config libpcap-dev libcap2-bin
 ```
 
-After installing Rust, build first and then run the binary with capture permission:
+After installing Rust, build the binary:
 
 ```console
 cargo build --release
-sudo ./target/release/netwatch-rs
 ```
 
-Instead of running the whole program as root, Linux can grant capture capabilities to that specific binary:
+Linux normally restricts packet capture. Grant only the raw-packet capability to this executable:
 
 ```console
-sudo setcap cap_net_raw,cap_net_admin=eip ./target/release/netwatch-rs
+sudo setcap cap_net_raw=ep ./target/release/netwatch-rs
 ./target/release/netwatch-rs
 ```
 
-Capabilities must be applied again after rebuilding the executable.
+If libpcap still reports that a particular interface cannot be opened, the broader fallback is:
+
+```console
+sudo setcap cap_net_raw,cap_net_admin=ep ./target/release/netwatch-rs
+```
+
+Running with `sudo` also works, but unnecessarily runs the entire application as root and can create root-owned history and capture files. File capabilities must be applied again after rebuilding because Cargo replaces the executable.
 
 ### Windows 10 or 11
 
@@ -112,6 +129,8 @@ Npcap is not added permanently to your user or system `PATH`.
 
 Run the terminal as Administrator if Npcap access or process attribution is denied.
 
+People using the prebuilt Windows release need the Npcap runtime, but do not need Rust, Visual Studio, or the Npcap SDK.
+
 ## Data and privacy
 
 The default data directory is `netwatch-data/` in the current working directory:
@@ -124,6 +143,8 @@ netwatch-data/
 ```
 
 Set `NETWATCH_DATA_DIR` to use another location. The SQLite database contains flow metadata and byte counts, not packet payloads. Retrospective packet buffers exist only in memory and disappear when the program exits. PCAPNG files can contain private plaintext, credentials, or application data; handle them as sensitive files.
+
+Do not attach `netwatch.db`, PCAP, or PCAPNG files to a public issue unless you have deliberately reviewed and sanitized their contents.
 
 ## Important interpretation notes
 
@@ -152,6 +173,8 @@ cargo test --all-targets
 The reusable capture and accounting code lives in `src/lib.rs`; `src/ui.rs` is the terminal frontend. This separation is intentional so a future desktop widget can consume the same core.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the data flow and design invariants.
+
+Release history is recorded in [CHANGELOG.md](CHANGELOG.md). Security issues should be reported using the process in [SECURITY.md](SECURITY.md), not through a public issue.
 
 ## License
 

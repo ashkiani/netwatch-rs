@@ -66,11 +66,11 @@ fn launch_windows_monitor() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn find_npcap_directory() -> Option<std::path::PathBuf> {
-    use std::{env, ffi::OsString, path::PathBuf};
+    use std::{env, path::PathBuf};
 
     let windows = env::var_os("WINDIR").or_else(|| env::var_os("SystemRoot"));
     let installed = windows.map(|path| PathBuf::from(path).join("System32").join("Npcap"));
-    let path = env::var_os("PATH").unwrap_or_else(OsString::new);
+    let path = env::var_os("PATH").unwrap_or_default();
     installed
         .into_iter()
         .chain(env::split_paths(&path))
