@@ -30,6 +30,7 @@ use ratatui::{
 };
 
 const HISTORY_SECONDS: i64 = 24 * 60 * 60;
+const RECENTLY_ACTIVE_MS: i64 = 15_000;
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
@@ -91,6 +92,7 @@ enum Screen {
 
 #[derive(Clone, Copy, Debug)]
 enum SortMode {
+    Stable,
     LastSeen,
     Minute,
     Hour,
@@ -101,16 +103,18 @@ enum SortMode {
 impl SortMode {
     fn next(self) -> Self {
         match self {
+            Self::Stable => Self::LastSeen,
             Self::LastSeen => Self::Minute,
             Self::Minute => Self::Hour,
             Self::Hour => Self::Day,
             Self::Day => Self::Remote,
-            Self::Remote => Self::LastSeen,
+            Self::Remote => Self::Stable,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Stable => "stable",
             Self::LastSeen => "last seen",
             Self::Minute => "1 minute",
             Self::Hour => "1 hour",
@@ -153,7 +157,7 @@ impl App {
             database.load(now_ms.div_euclid(1_000) - HISTORY_SECONDS)?,
             now_ms,
         );
-        let mut app = Self {
+        let app = Self {
             screen: Screen::Interfaces,
             devices,
             checked,
@@ -169,15 +173,12 @@ impl App {
             table_state: TableState::default().with_selected(Some(0)),
             filter: String::new(),
             editing_filter: false,
-            sort_mode: SortMode::LastSeen,
+            sort_mode: SortMode::Stable,
             data_dir: data_dir.to_owned(),
             status: "Choose one or more interfaces, then press Enter".to_owned(),
             last_enrichment: Instant::now(),
             last_flush: Instant::now(),
         };
-        if !app.checked.iter().any(|checked| *checked) && !app.checked.is_empty() {
-            app.checked[0] = true;
-        }
         Ok(app)
     }
 
@@ -234,6 +235,7 @@ impl App {
     }
 
     fn update(&mut self) {
+        let selected_key = self.selected_view().map(|view| view.key.clone());
         if let Some(receiver) = &self.receiver {
             for event in receiver.try_iter().take(20_000) {
                 self.flow_table.record(event);
@@ -256,6 +258,7 @@ impl App {
         self.views = self.flow_table.views(now_ms);
         self.views.retain(|view| view.matches_filter(&self.filter));
         match self.sort_mode {
+            SortMode::Stable => self.views.sort_by_key(|view| view.order),
             SortMode::LastSeen => self.views.sort_by_key(|view| Reverse(view.last_seen_ms)),
             SortMode::Minute => self
                 .views
@@ -270,9 +273,17 @@ impl App {
                 .views
                 .sort_by_key(|view| view.key.remote_address.to_string()),
         }
-        let selected = self.table_state.selected().unwrap_or_default();
-        self.table_state
-            .select((!self.views.is_empty()).then_some(selected.min(self.views.len() - 1)));
+        let selected = selected_key
+            .and_then(|key| self.views.iter().position(|view| view.key == key))
+            .or_else(|| {
+                (!self.views.is_empty()).then(|| {
+                    self.table_state
+                        .selected()
+                        .unwrap_or_default()
+                        .min(self.views.len() - 1)
+                })
+            });
+        self.table_state.select(selected);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool, String> {
@@ -378,6 +389,16 @@ impl App {
             self.status = "Select a flow before starting a capture".to_owned();
             return;
         };
+        let idle_ms = Local::now()
+            .timestamp_millis()
+            .saturating_sub(view.last_seen_ms);
+        if idle_ms > RECENTLY_ACTIVE_MS {
+            self.status = format!(
+                "Selected flow is inactive (no packet for {} seconds); generate traffic before capturing",
+                idle_ms / 1_000
+            );
+            return;
+        }
         let Some(identity) = self.local_identity.clone() else {
             return;
         };
@@ -633,6 +654,7 @@ impl App {
                     .collect(),
             )
         };
+        let now_ms = Local::now().timestamp_millis();
         let rows = self.views.iter().map(|view| {
             let host = view
                 .hostname
@@ -685,13 +707,21 @@ impl App {
                     human_bytes(view.minute.rx_bytes),
                 ]
             };
-            Row::new(values).style(match view.direction {
-                netwatch_rs::model::Direction::Outbound => Style::default().fg(Color::Cyan),
-                netwatch_rs::model::Direction::Inbound => Style::default().fg(Color::Green),
-                netwatch_rs::model::Direction::Bidirectional => Style::default().fg(Color::White),
-                netwatch_rs::model::Direction::Local => Style::default().fg(Color::Magenta),
-                netwatch_rs::model::Direction::Unknown => Style::default().fg(Color::DarkGray),
-            })
+            let recently_active = now_ms.saturating_sub(view.last_seen_ms) <= RECENTLY_ACTIVE_MS;
+            let style = if recently_active {
+                match view.direction {
+                    netwatch_rs::model::Direction::Outbound => Style::default().fg(Color::Cyan),
+                    netwatch_rs::model::Direction::Inbound => Style::default().fg(Color::Green),
+                    netwatch_rs::model::Direction::Bidirectional => {
+                        Style::default().fg(Color::White)
+                    }
+                    netwatch_rs::model::Direction::Local => Style::default().fg(Color::Magenta),
+                    netwatch_rs::model::Direction::Unknown => Style::default().fg(Color::DarkGray),
+                }
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            Row::new(values).style(style)
         });
         let title = format!(
             " flows: {} · sort: {} · filter: {} ",

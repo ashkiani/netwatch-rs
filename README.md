@@ -11,7 +11,10 @@ A cross-platform terminal dashboard for seeing the packets that enter and leave 
 - Stores minute buckets in SQLite so the rolling history survives restarts.
 - Correlates processes with TCP and UDP sockets on a best-effort basis.
 - Learns hostnames passively from ordinary DNS replies without making its own network requests.
-- Filters and sorts a live, adaptive terminal table.
+- Keeps flows visible for 24 hours. Inactive rows are dimmed instead of removed.
+- Uses stable discovery order by default, so existing rows do not move and new flows append at the bottom.
+- Preserves the selected flow even when an explicit alternate sort mode changes row positions.
+- Filters and optionally sorts a live, adaptive terminal table.
 - Starts and stops a full-packet PCAPNG capture for the selected row. The result opens in Wireshark.
 - Reports packets dropped by the application, capture driver, or interface.
 
@@ -39,7 +42,7 @@ On the dashboard:
 | `x` | Stop and save the active row capture |
 | `q` | Save history and quit |
 
-Only one per-row capture can be active at a time. A capture begins when you press `c`; it is not retroactive. Files are saved under `netwatch-data/captures/`.
+Only one per-row capture can be active at a time. A capture begins when you press `c`; it is not retroactive. To avoid misleading empty captures, a flow with no packet in the last 15 seconds cannot start a capture. If no packet matches after capture starts, netwatch reports that clearly and removes the empty file. Successful files are saved under `netwatch-data/captures/`.
 Quitting also stops and flushes an active row capture safely.
 
 ## Requirements
@@ -83,6 +86,13 @@ cargo build --release
 target\release\netwatch-rs.exe
 ```
 
+The Windows build creates two executables in `target\release`:
+
+- `netwatch-rs.exe` is the executable you run. It locates the installed Npcap DLL directory automatically and displays a readable instruction if Npcap is missing.
+- `netwatch-monitor.exe` is the internal monitor process. Keep it beside `netwatch-rs.exe`; do not launch it directly.
+
+Npcap is not added permanently to your user or system `PATH`.
+
 Run the terminal as Administrator if Npcap access or process attribution is denied.
 
 ## Data and privacy
@@ -108,6 +118,8 @@ Set `NETWATCH_DATA_DIR` to use another location. The SQLite database contains fl
 - A `?` direction means neither endpoint matched an address assigned to the selected interfaces. This is useful for broadcast, bridged, tunnel, and unusual link-layer traffic.
 - `OUT` or `IN` means traffic has so far been observed only in that direction; `BOTH` means the flow has transmitted and received. `LOCAL` has local endpoints on both sides.
 - `FIRST` is when netwatch first observed the flow (including restored history), not an operating-system socket creation timestamp.
+- The default `stable` sort is discovery order. Existing rows remain fixed and newly discovered flows appear at the bottom. Pressing `s` deliberately selects other sort modes, some of which can move as live totals change.
+- A dim row has not produced a packet in the last 15 seconds. It remains visible until its last packet is more than 24 hours old.
 - Npcap is separately licensed and is not redistributed with this project. Review its license if you use it on many Windows systems or distribute an installer.
 
 ## Development

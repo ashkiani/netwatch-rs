@@ -10,6 +10,8 @@ const HISTORY_SECONDS: i64 = 24 * 60 * 60;
 #[derive(Clone, Debug)]
 pub struct FlowView {
     pub key: FlowKey,
+    /// Stable discovery order. Existing flows keep their position as traffic arrives.
+    pub order: u64,
     pub direction: Direction,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
@@ -58,6 +60,7 @@ pub struct PersistedBucket {
 #[derive(Debug)]
 struct FlowState {
     key: FlowKey,
+    order: u64,
     direction: Direction,
     first_seen_ms: i64,
     last_seen_ms: i64,
@@ -69,9 +72,10 @@ struct FlowState {
 }
 
 impl FlowState {
-    fn new(event: &PacketEvent, hostname: Option<String>) -> Self {
+    fn new(event: &PacketEvent, hostname: Option<String>, order: u64) -> Self {
         Self {
             key: event.key.clone(),
+            order,
             direction: event.direction,
             first_seen_ms: event.timestamp_ms,
             last_seen_ms: event.timestamp_ms,
@@ -83,9 +87,10 @@ impl FlowState {
         }
     }
 
-    fn from_persisted(bucket: &PersistedBucket) -> Self {
+    fn from_persisted(bucket: &PersistedBucket, order: u64) -> Self {
         Self {
             key: bucket.key.clone(),
+            order,
             direction: bucket.direction,
             first_seen_ms: bucket.first_seen_ms,
             last_seen_ms: bucket.last_seen_ms,
@@ -149,6 +154,7 @@ impl FlowState {
     fn view(&self, now_second: i64) -> FlowView {
         FlowView {
             key: self.key.clone(),
+            order: self.order,
             direction: self.direction,
             first_seen_ms: self.first_seen_ms,
             last_seen_ms: self.last_seen_ms,
@@ -167,11 +173,18 @@ pub struct FlowTable {
     flows: HashMap<FlowKey, FlowState>,
     dns_names: HashMap<IpAddr, String>,
     dirty: HashSet<(FlowKey, i64)>,
+    next_order: u64,
 }
 
 impl FlowTable {
-    pub fn restore(&mut self, buckets: Vec<PersistedBucket>, now_ms: i64) {
+    pub fn restore(&mut self, mut buckets: Vec<PersistedBucket>, now_ms: i64) {
         let cutoff = now_ms.div_euclid(1_000) - HISTORY_SECONDS;
+        buckets.sort_by(|left, right| {
+            left.first_seen_ms
+                .cmp(&right.first_seen_ms)
+                .then_with(|| left.key.cmp(&right.key))
+                .then_with(|| left.minute_epoch.cmp(&right.minute_epoch))
+        });
         for bucket in buckets {
             if bucket.minute_epoch < cutoff {
                 continue;
@@ -181,10 +194,17 @@ impl FlowTable {
             {
                 self.dns_names.insert(*ip, name);
             }
+            if !self.flows.contains_key(&bucket.key) {
+                let order = self.take_next_order();
+                self.flows.insert(
+                    bucket.key.clone(),
+                    FlowState::from_persisted(&bucket, order),
+                );
+            }
             let state = self
                 .flows
-                .entry(bucket.key.clone())
-                .or_insert_with(|| FlowState::from_persisted(&bucket));
+                .get_mut(&bucket.key)
+                .expect("restored flow was just inserted");
             state.first_seen_ms = state.first_seen_ms.min(bucket.first_seen_ms);
             state.last_seen_ms = state.last_seen_ms.max(bucket.last_seen_ms);
             if bucket.hostname.is_some() {
@@ -220,9 +240,14 @@ impl FlowTable {
         };
         let minute = event.timestamp_ms.div_euclid(60_000) * 60;
         let key = event.key.clone();
+        if !self.flows.contains_key(&key) {
+            let order = self.take_next_order();
+            self.flows
+                .insert(key.clone(), FlowState::new(&event, hostname, order));
+        }
         self.flows
-            .entry(key.clone())
-            .or_insert_with(|| FlowState::new(&event, hostname))
+            .get_mut(&key)
+            .expect("recorded flow was just inserted")
             .record(&event);
         self.dirty.insert((key, minute));
     }
@@ -231,13 +256,16 @@ impl FlowTable {
         let now_second = now_ms.div_euclid(1_000);
         self.flows
             .retain(|_, state| state.last_seen_ms >= now_ms - HISTORY_SECONDS * 1_000);
-        self.flows
+        let mut views = self
+            .flows
             .values_mut()
             .map(|state| {
                 state.prune(now_second);
                 state.view(now_second)
             })
-            .collect()
+            .collect::<Vec<_>>();
+        views.sort_by_key(|view| view.order);
+        views
     }
 
     pub fn apply_processes(&mut self, sockets: &HashMap<SocketIdentity, ProcessInfo>) {
@@ -322,6 +350,12 @@ impl FlowTable {
                 .map(|bucket| (bucket.key.clone(), bucket.minute_epoch)),
         );
     }
+
+    fn take_next_order(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        order
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -387,5 +421,42 @@ mod tests {
         let buckets = table.take_dirty();
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].traffic.tx_bytes, 50);
+    }
+
+    #[test]
+    fn active_traffic_does_not_reorder_existing_flows() {
+        let mut table = FlowTable::default();
+        let first = event(100_000, TransferDirection::Tx, 10);
+        let mut second = event(101_000, TransferDirection::Tx, 20);
+        second.key.remote_address = Address::Ip("203.0.113.9".parse().unwrap());
+        table.record(first.clone());
+        table.record(second.clone());
+
+        let before = table
+            .views(101_000)
+            .into_iter()
+            .map(|view| view.key)
+            .collect::<Vec<_>>();
+        table.record(event(102_000, TransferDirection::Rx, 30));
+        let after = table
+            .views(102_000)
+            .into_iter()
+            .map(|view| view.key)
+            .collect::<Vec<_>>();
+
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn inactive_flow_remains_visible_for_twenty_four_hours() {
+        let mut table = FlowTable::default();
+        table.record(event(100_000, TransferDirection::Tx, 10));
+
+        assert_eq!(table.views(100_000 + HISTORY_SECONDS * 1_000 - 1).len(), 1);
+        assert!(
+            table
+                .views(100_000 + HISTORY_SECONDS * 1_000 + 1)
+                .is_empty()
+        );
     }
 }

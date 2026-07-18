@@ -30,6 +30,8 @@ The selected-row recorder is deliberately separate. Pressing `c` opens a second 
 8. Full payload is written only after an explicit per-row capture command.
 9. Persistent history is bounded to 24 hours and is updated transactionally.
 10. The core library has no terminal dependency in its public model, allowing another frontend later.
+11. Every flow receives an immutable discovery order. Ordinary traffic updates never move rows in the default UI order.
+12. Windows starts through a dependency-free launcher that locates Npcap before starting the linked monitor process.
 
 ## Decoder coverage
 

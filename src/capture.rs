@@ -49,10 +49,10 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
         .map(|device| device.name);
     let devices =
         Device::list().map_err(|error| format!("could not list capture interfaces: {error}"))?;
-    Ok(devices
+    let mut devices = devices
         .into_iter()
         .map(|device| DeviceInfo {
-            is_default: default_name.as_deref() == Some(device.name.as_str()),
+            is_default: false,
             name: device.name,
             description: device.desc,
             addresses: device
@@ -61,7 +61,28 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
                 .map(|address| address.addr)
                 .collect(),
         })
-        .collect())
+        .collect::<Vec<_>>();
+    let preferred = devices
+        .iter()
+        .position(|device| {
+            default_name.as_deref() == Some(device.name.as_str()) && has_usable_address(device)
+        })
+        .or_else(|| devices.iter().position(has_usable_address));
+    if let Some(index) = preferred {
+        devices[index].is_default = true;
+    }
+    Ok(devices)
+}
+
+fn has_usable_address(device: &DeviceInfo) -> bool {
+    device.addresses.iter().any(|address| match address {
+        IpAddr::V4(address) => {
+            !address.is_loopback() && !address.is_link_local() && !address.is_unspecified()
+        }
+        IpAddr::V6(address) => {
+            !address.is_loopback() && !address.is_unicast_link_local() && !address.is_unspecified()
+        }
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -278,6 +299,7 @@ impl RowCapture {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(join) = self.join.take() {
             let _ = join.join();
+            mark_empty_capture(&self.path, &self.stats);
         }
     }
 
@@ -285,6 +307,22 @@ impl RowCapture {
         self.join.as_ref().is_some_and(|join| !join.is_finished())
             && !self.stop.load(Ordering::Relaxed)
     }
+}
+
+fn mark_empty_capture(path: &Path, stats: &SharedStats) {
+    let snapshot = stats.snapshot();
+    if snapshot.packets != 0 {
+        return;
+    }
+    let removed = std::fs::remove_file(path).is_ok();
+    let reason = snapshot
+        .error
+        .unwrap_or_else(|| "no packets matched the selected flow after capture started".to_owned());
+    stats.set_error(if removed {
+        format!("{reason}; the empty capture file was removed")
+    } else {
+        reason
+    });
 }
 
 impl Drop for RowCapture {
@@ -449,5 +487,20 @@ mod tests {
         };
         assert_eq!(packet.original_len, 4);
         assert_eq!(packet.data.as_ref(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn empty_capture_is_removed_and_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("empty.pcapng");
+        std::fs::write(&path, [0u8; 48]).unwrap();
+        let stats = SharedStats::default();
+
+        mark_empty_capture(&path, &stats);
+
+        assert!(!path.exists());
+        let error = stats.snapshot().error.unwrap();
+        assert!(error.contains("no packets matched"));
+        assert!(error.contains("empty capture file was removed"));
     }
 }
