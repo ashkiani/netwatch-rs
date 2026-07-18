@@ -13,10 +13,13 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use netwatch_rs::{
-    capture::{CaptureWorker, DeviceInfo, RowCapture, list_devices},
+    capture::{
+        BufferLimits, CaptureWorker, CapturedPacket, DEFAULT_FLOW_BUFFER_MIB,
+        DEFAULT_TOTAL_BUFFER_MIB, DeviceInfo, MIB, PacketBuffer, RowCapture, list_devices,
+    },
     enrichment::{ProcessResolver, local_mac_addresses},
     flow::{FlowTable, FlowView},
-    model::{PacketEvent, display_port},
+    model::{FlowKey, display_port},
     packet::LocalIdentity,
     persistence::Database,
 };
@@ -31,16 +34,21 @@ use ratatui::{
 
 const HISTORY_SECONDS: i64 = 24 * 60 * 60;
 const RECENTLY_ACTIVE_MS: i64 = 15_000;
+const CAPTURE_CHANNEL_PACKETS: usize = 4_096;
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
 pub fn run(data_dir: &Path) -> Result<(), String> {
+    let Some(buffer_limits) = parse_cli(std::env::args().skip(1))? else {
+        println!("{}", usage());
+        return Ok(());
+    };
     let devices = list_devices()?;
     if devices.is_empty() {
         return Err("no packet-capture interfaces were found".to_owned());
     }
     let mut terminal = TerminalSession::new()?;
-    let mut app = App::new(devices, data_dir)?;
+    let mut app = App::new(devices, data_dir, buffer_limits)?;
     let result = app.run(terminal.terminal_mut());
     app.shutdown();
     result
@@ -92,7 +100,7 @@ enum Screen {
 
 #[derive(Clone, Copy, Debug)]
 enum SortMode {
-    Stable,
+    Newest,
     LastSeen,
     Minute,
     Hour,
@@ -103,18 +111,18 @@ enum SortMode {
 impl SortMode {
     fn next(self) -> Self {
         match self {
-            Self::Stable => Self::LastSeen,
+            Self::Newest => Self::LastSeen,
             Self::LastSeen => Self::Minute,
             Self::Minute => Self::Hour,
             Self::Hour => Self::Day,
             Self::Day => Self::Remote,
-            Self::Remote => Self::Stable,
+            Self::Remote => Self::Newest,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Stable => "stable",
+            Self::Newest => "newest first",
             Self::LastSeen => "last seen",
             Self::Minute => "1 minute",
             Self::Hour => "1 hour",
@@ -129,9 +137,9 @@ struct App {
     devices: Vec<DeviceInfo>,
     checked: Vec<bool>,
     interface_cursor: usize,
-    local_identity: Option<LocalIdentity>,
-    receiver: Option<Receiver<PacketEvent>>,
+    receiver: Option<Receiver<CapturedPacket>>,
     workers: Vec<CaptureWorker>,
+    packet_buffer: PacketBuffer,
     row_capture: Option<RowCapture>,
     flow_table: FlowTable,
     database: Database,
@@ -148,7 +156,11 @@ struct App {
 }
 
 impl App {
-    fn new(devices: Vec<DeviceInfo>, data_dir: &Path) -> Result<Self, String> {
+    fn new(
+        devices: Vec<DeviceInfo>,
+        data_dir: &Path,
+        buffer_limits: BufferLimits,
+    ) -> Result<Self, String> {
         let checked = devices.iter().map(|device| device.is_default).collect();
         let database = Database::open(&data_dir.join("netwatch.db"))?;
         let now_ms = Local::now().timestamp_millis();
@@ -162,9 +174,9 @@ impl App {
             devices,
             checked,
             interface_cursor: 0,
-            local_identity: None,
             receiver: None,
             workers: Vec::new(),
+            packet_buffer: PacketBuffer::new(buffer_limits),
             row_capture: None,
             flow_table,
             database,
@@ -173,7 +185,7 @@ impl App {
             table_state: TableState::default().with_selected(Some(0)),
             filter: String::new(),
             editing_filter: false,
-            sort_mode: SortMode::Stable,
+            sort_mode: SortMode::Newest,
             data_dir: data_dir.to_owned(),
             status: "Choose one or more interfaces, then press Enter".to_owned(),
             last_enrichment: Instant::now(),
@@ -221,13 +233,12 @@ impl App {
             .flat_map(|device| device.addresses.iter().copied())
             .collect::<Vec<_>>();
         let identity = LocalIdentity::new(ips, local_mac_addresses());
-        let (sender, receiver) = bounded(32_768);
+        let (sender, receiver) = bounded(CAPTURE_CHANNEL_PACKETS);
         self.workers = selected
             .into_iter()
             .map(|device| CaptureWorker::start(device, identity.clone(), sender.clone()))
             .collect();
         drop(sender);
-        self.local_identity = Some(identity);
         self.receiver = Some(receiver);
         self.screen = Screen::Dashboard;
         self.status = "Monitoring started".to_owned();
@@ -236,10 +247,13 @@ impl App {
 
     fn update(&mut self) {
         let selected_key = self.selected_view().map(|view| view.key.clone());
-        if let Some(receiver) = &self.receiver {
-            for event in receiver.try_iter().take(20_000) {
-                self.flow_table.record(event);
-            }
+        let packets = self
+            .receiver
+            .as_ref()
+            .map(|receiver| receiver.try_iter().take(20_000).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for packet in packets {
+            self.record_packet(packet);
         }
         if self.last_enrichment.elapsed() >= Duration::from_secs(2) {
             match self.process_resolver.snapshot() {
@@ -258,7 +272,7 @@ impl App {
         self.views = self.flow_table.views(now_ms);
         self.views.retain(|view| view.matches_filter(&self.filter));
         match self.sort_mode {
-            SortMode::Stable => self.views.sort_by_key(|view| view.order),
+            SortMode::Newest => self.views.sort_by_key(|view| Reverse(view.order)),
             SortMode::LastSeen => self.views.sort_by_key(|view| Reverse(view.last_seen_ms)),
             SortMode::Minute => self
                 .views
@@ -273,17 +287,22 @@ impl App {
                 .views
                 .sort_by_key(|view| view.key.remote_address.to_string()),
         }
-        let selected = selected_key
-            .and_then(|key| self.views.iter().position(|view| view.key == key))
-            .or_else(|| {
-                (!self.views.is_empty()).then(|| {
-                    self.table_state
-                        .selected()
-                        .unwrap_or_default()
-                        .min(self.views.len() - 1)
-                })
-            });
+        let selected = selection_after_refresh(
+            &self.views,
+            selected_key.as_ref(),
+            self.table_state.selected(),
+        );
         self.table_state.select(selected);
+    }
+
+    fn record_packet(&mut self, packet: CapturedPacket) {
+        if let Some(capture) = &mut self.row_capture
+            && let Err(error) = capture.record(&packet)
+        {
+            self.status = format!("Row capture failed: {error}");
+        }
+        self.flow_table.record(packet.event.clone());
+        self.packet_buffer.record(packet);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool, String> {
@@ -389,22 +408,17 @@ impl App {
             self.status = "Select a flow before starting a capture".to_owned();
             return;
         };
-        let idle_ms = Local::now()
-            .timestamp_millis()
-            .saturating_sub(view.last_seen_ms);
-        if idle_ms > RECENTLY_ACTIVE_MS {
-            self.status = format!(
-                "Selected flow is inactive (no packet for {} seconds); generate traffic before capturing",
-                idle_ms / 1_000
-            );
-            return;
-        }
-        let Some(identity) = self.local_identity.clone() else {
-            return;
-        };
-        match RowCapture::start(view.key.clone(), identity, &self.data_dir.join("captures")) {
+        let key = view.key.clone();
+        let buffered = self.packet_buffer.snapshot(&key);
+        match RowCapture::start(key, &self.data_dir.join("captures"), &buffered) {
             Ok(capture) => {
-                self.status = format!("Capturing selected row to {}", capture.path.display());
+                let stats = capture.stats();
+                self.status = format!(
+                    "Capture started with {} buffered packets ({}); appending live packets to {}",
+                    stats.packets,
+                    human_bytes(stats.bytes),
+                    capture.path.display()
+                );
                 self.row_capture = Some(capture);
             }
             Err(error) => self.status = error,
@@ -421,10 +435,9 @@ impl App {
         self.status = stats.error.map_or_else(
             || {
                 format!(
-                    "Saved {} packets ({}, {} capture drops) to {}",
+                    "Saved {} packets ({}) to {}",
                     stats.packets,
                     human_bytes(stats.bytes),
-                    stats.kernel_dropped + stats.interface_dropped,
                     capture.path.display()
                 )
             },
@@ -456,10 +469,13 @@ impl App {
         for worker in &mut self.workers {
             worker.stop();
         }
-        if let Some(receiver) = &self.receiver {
-            for event in receiver.try_iter() {
-                self.flow_table.record(event);
-            }
+        let packets = self
+            .receiver
+            .as_ref()
+            .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for packet in packets {
+            self.record_packet(packet);
         }
         let _ = self.flush_history(true);
     }
@@ -563,11 +579,19 @@ impl App {
                 errors.push(error);
             }
         }
+        let eviction_note = if self.packet_buffer.evicted_flows() == 0 {
+            String::new()
+        } else {
+            format!(" · {} buffers evicted", self.packet_buffer.evicted_flows())
+        };
         let title = format!(
-            " netwatch-rs · {} · {} packets · {} · {} dropped ",
+            " netwatch-rs · {} · {} packets · {} · buffer {}/{}{} · {} dropped ",
             interfaces.join(", "),
             packets,
             human_bytes(bytes),
+            human_bytes(self.packet_buffer.total_stats().bytes as u64),
+            human_bytes(self.packet_buffer.limits().total_bytes as u64),
+            eviction_note,
             dropped
         );
         let message = if errors.is_empty() {
@@ -747,15 +771,17 @@ impl App {
 
     fn render_details(&self, frame: &mut Frame, area: Rect) {
         let lines = if let Some(view) = self.selected_view() {
+            let buffered = self.packet_buffer.flow_stats(&view.key);
             let capture = self.row_capture.as_ref().map_or_else(
                 || "inactive".to_owned(),
                 |capture| {
                     let stats = capture.stats();
+                    let buffered = capture.buffered_stats();
                     if let Some(error) = stats.error {
                         format!("ERROR · {error} · {}", capture.path.display())
                     } else {
                         format!(
-                            "{} · {} packets · {} · {} drops · {}",
+                            "{} · {} packets · {} · history {} / {} · {}",
                             if capture.is_running() {
                                 "ACTIVE"
                             } else {
@@ -763,7 +789,8 @@ impl App {
                             },
                             stats.packets,
                             human_bytes(stats.bytes),
-                            stats.kernel_dropped + stats.interface_dropped,
+                            buffered.0,
+                            human_bytes(buffered.1),
                             capture.path.display()
                         )
                     }
@@ -797,6 +824,12 @@ impl App {
                     human_bytes(view.hour.rx_bytes),
                     human_bytes(view.day.tx_bytes),
                     human_bytes(view.day.rx_bytes)
+                )),
+                Line::from(format!(
+                    "Buffer  {} packets · {} / {} per-flow limit",
+                    buffered.packets,
+                    human_bytes(buffered.bytes as u64),
+                    human_bytes(self.packet_buffer.limits().per_flow_bytes as u64)
                 )),
                 Line::from(format!("Row capture  {capture}")),
             ]
@@ -848,6 +881,74 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+fn selection_after_refresh(
+    views: &[FlowView],
+    selected_key: Option<&FlowKey>,
+    previous_index: Option<usize>,
+) -> Option<usize> {
+    selected_key
+        .and_then(|key| views.iter().position(|view| &view.key == key))
+        .or_else(|| {
+            (!views.is_empty()).then(|| previous_index.unwrap_or_default().min(views.len() - 1))
+        })
+}
+
+fn parse_cli<I, S>(arguments: I) -> Result<Option<BufferLimits>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut flow_mib = DEFAULT_FLOW_BUFFER_MIB;
+    let mut total_mib = DEFAULT_TOTAL_BUFFER_MIB;
+    let mut arguments = arguments.into_iter().map(Into::into).peekable();
+
+    while let Some(argument) = arguments.next() {
+        if matches!(argument.as_str(), "-h" | "--help") {
+            return Ok(None);
+        }
+        let (name, inline_value) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(name, value)| {
+                (name, Some(value.to_owned()))
+            });
+        let value = match name {
+            "--flow-buffer-mib" | "--total-buffer-mib" => inline_value
+                .or_else(|| arguments.next())
+                .ok_or_else(|| format!("{name} requires a positive whole-number value"))?,
+            _ => {
+                return Err(format!("unknown option `{argument}`\n\n{}", usage()));
+            }
+        };
+        let parsed = value.parse::<usize>().map_err(|_| {
+            format!("invalid value `{value}` for {name}; use a positive whole number")
+        })?;
+        if parsed == 0 || parsed.checked_mul(MIB).is_none() {
+            return Err(format!(
+                "invalid value `{value}` for {name}; use a positive whole number"
+            ));
+        }
+        match name {
+            "--flow-buffer-mib" => flow_mib = parsed,
+            "--total-buffer-mib" => total_mib = parsed,
+            _ => unreachable!(),
+        }
+    }
+
+    if total_mib < flow_mib {
+        return Err(format!(
+            "--total-buffer-mib ({total_mib}) must be at least --flow-buffer-mib ({flow_mib})"
+        ));
+    }
+    Ok(Some(BufferLimits {
+        per_flow_bytes: flow_mib * MIB,
+        total_bytes: total_mib * MIB,
+    }))
+}
+
+fn usage() -> &'static str {
+    "netwatch-rs\n\nUsage:\n  netwatch-rs [--flow-buffer-mib N] [--total-buffer-mib N]\n\nOptions:\n  --flow-buffer-mib N   Retrospective packet memory per flow (default: 1)\n  --total-buffer-mib N  Maximum retrospective packet memory (default: 256)\n  -h, --help            Show this help"
+}
+
 fn format_time(timestamp_ms: i64) -> String {
     Local
         .timestamp_millis_opt(timestamp_ms)
@@ -881,5 +982,60 @@ mod tests {
     fn formats_byte_counts_compactly() {
         assert_eq!(human_bytes(999), "999B");
         assert_eq!(human_bytes(1_536), "1.5KiB");
+    }
+
+    #[test]
+    fn parses_buffer_limits_and_rejects_an_impossible_total() {
+        let limits = parse_cli(["--flow-buffer-mib", "2", "--total-buffer-mib=64"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(limits.per_flow_bytes, 2 * MIB);
+        assert_eq!(limits.total_bytes, 64 * MIB);
+
+        let error = parse_cli(["--flow-buffer-mib", "4", "--total-buffer-mib", "2"]).unwrap_err();
+        assert!(error.contains("must be at least"));
+    }
+
+    #[test]
+    fn selection_follows_the_same_flow_after_a_new_row_is_inserted() {
+        let mut table = FlowTable::default();
+        let first = test_event("198.51.100.1", 1_000);
+        let selected_key = first.event.key.clone();
+        table.record(first.event);
+        let second = test_event("203.0.113.2", 2_000);
+        table.record(second.event);
+        let mut views = table.views(2_000);
+        views.sort_by_key(|view| Reverse(view.order));
+
+        assert_eq!(
+            selection_after_refresh(&views, Some(&selected_key), Some(0)),
+            Some(1)
+        );
+    }
+
+    fn test_event(remote: &str, timestamp_ms: i64) -> CapturedPacket {
+        use netwatch_rs::model::{Address, Direction, PacketEvent, Protocol, TransferDirection};
+
+        CapturedPacket {
+            event: PacketEvent {
+                key: FlowKey {
+                    interface: "test0".to_owned(),
+                    protocol: Protocol::Tcp,
+                    local_address: Address::Ip("192.0.2.1".parse().unwrap()),
+                    local_port: Some(50_000),
+                    remote_address: Address::Ip(remote.parse().unwrap()),
+                    remote_port: Some(443),
+                },
+                direction: Direction::Outbound,
+                transfer: TransferDirection::Tx,
+                timestamp_ms,
+                wire_len: 64,
+                dns_names: Vec::new(),
+            },
+            datalink: 1,
+            timestamp: Duration::from_millis(timestamp_ms as u64),
+            original_len: 64,
+            data: vec![0; 64],
+        }
     }
 }

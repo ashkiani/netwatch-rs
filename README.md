@@ -12,13 +12,14 @@ A cross-platform terminal dashboard for seeing the packets that enter and leave 
 - Correlates processes with TCP and UDP sockets on a best-effort basis.
 - Learns hostnames passively from ordinary DNS replies without making its own network requests.
 - Keeps flows visible for 24 hours. Inactive rows are dimmed instead of removed.
-- Uses stable discovery order by default, so existing rows do not move and new flows append at the bottom.
-- Preserves the selected flow even when an explicit alternate sort mode changes row positions.
-- Filters and optionally sorts a live, adaptive terminal table.
-- Starts and stops a full-packet PCAPNG capture for the selected row. The result opens in Wireshark.
+- Shows newly discovered flows at the top without moving existing flows when more packets arrive.
+- Keeps the highlight attached to the selected flow even when new rows are inserted above it.
+- Retains a bounded full-packet memory buffer for every observed flow, including inactive flows.
+- Starts a PCAPNG with the selected row's buffered history, then appends live packets until stopped.
+- Filters and sorts a live, adaptive terminal table.
 - Reports packets dropped by the application, capture driver, or interface.
 
-The main monitor retains only decoded metadata and captures the first 512 bytes needed to classify packets. A per-row capture is different: while active, it records the complete matching packets, including payload, to disk.
+The normal monitor captures complete packets once and uses that single stream for accounting, buffering, and explicit row captures. Packet payloads are kept only in bounded memory until you press `c`; they are not written to temporary files. By default, each flow can retain 1 MiB and all flow buffers together can retain 256 MiB.
 
 ## Controls
 
@@ -38,12 +39,28 @@ On the dashboard:
 | `↑` / `↓` | Select a flow |
 | `f` or `/` | Edit the text filter |
 | `s` | Cycle through sort modes |
-| `c` | Start a PCAPNG capture for the selected row |
+| `c` | Save buffered history for the selected row and continue capturing it live |
 | `x` | Stop and save the active row capture |
 | `q` | Save history and quit |
 
-Only one per-row capture can be active at a time. A capture begins when you press `c`; it is not retroactive. To avoid misleading empty captures, a flow with no packet in the last 15 seconds cannot start a capture. If no packet matches after capture starts, netwatch reports that clearly and removes the empty file. Successful files are saved under `netwatch-data/captures/`.
+Only one per-row capture can be active at a time. Pressing `c` first writes the packets still retained for that flow, then appends matching packets as they arrive. This also works for an inactive flow as long as its buffer has not been evicted. Files are saved under `netwatch-data/captures/`.
 Quitting also stops and flushes an active row capture safely.
+
+## Buffer sizing
+
+The defaults are 1 MiB per flow and 256 MiB total. Both are adjustable when starting the program:
+
+```console
+netwatch-rs --flow-buffer-mib 2 --total-buffer-mib 512
+```
+
+On Windows after a release build:
+
+```console
+target\release\netwatch-rs.exe --flow-buffer-mib 2 --total-buffer-mib 512
+```
+
+The total must be at least as large as the per-flow limit. When one flow reaches its limit, its oldest complete packets are discarded. When all buffers reach the global limit, the least-recently-updated flow buffer is evicted. Current usage and the limit are shown in the status bar; the selected flow's retained packet count and size appear in the details panel.
 
 ## Requirements
 
@@ -106,7 +123,7 @@ netwatch-data/
     └── capture-YYYYMMDD-HHMMSS-protocol-remote.pcapng
 ```
 
-Set `NETWATCH_DATA_DIR` to use another location. The SQLite database contains flow metadata and byte counts, not packet payloads. PCAPNG files can contain private plaintext, credentials, or application data; handle them as sensitive files.
+Set `NETWATCH_DATA_DIR` to use another location. The SQLite database contains flow metadata and byte counts, not packet payloads. Retrospective packet buffers exist only in memory and disappear when the program exits. PCAPNG files can contain private plaintext, credentials, or application data; handle them as sensitive files.
 
 ## Important interpretation notes
 
@@ -114,11 +131,13 @@ Set `NETWATCH_DATA_DIR` to use another location. The SQLite database contains fl
 - The main capture uses non-promiscuous mode. It observes traffic addressed to/from the host plus normal broadcast/multicast traffic, not unrelated traffic from other machines.
 - Hostnames come from visible classic DNS. DNS-over-HTTPS and DNS-over-TLS intentionally hide that information, so an IP can remain unnamed.
 - Process attribution is inherently a race: a very short-lived socket can close before the periodic socket snapshot sees it. ICMP, ARP, and unknown protocols usually have no portable process owner.
+- Retrospective buffers begin when monitoring starts and do not survive a restart. A restored history row can therefore have traffic totals but no buffered packets.
+- Buffer limits count captured packet bytes. Rust collection bookkeeping and packets waiting briefly in the bounded capture channel use some additional memory.
 - Hour and day totals use persisted one-minute buckets, so their boundary has up to 59 seconds of granularity. The one-minute total uses one-second buckets while the program is running.
 - A `?` direction means neither endpoint matched an address assigned to the selected interfaces. This is useful for broadcast, bridged, tunnel, and unusual link-layer traffic.
 - `OUT` or `IN` means traffic has so far been observed only in that direction; `BOTH` means the flow has transmitted and received. `LOCAL` has local endpoints on both sides.
 - `FIRST` is when netwatch first observed the flow (including restored history), not an operating-system socket creation timestamp.
-- The default `stable` sort is discovery order. Existing rows remain fixed and newly discovered flows appear at the bottom. Pressing `s` deliberately selects other sort modes, some of which can move as live totals change.
+- The default sort is immutable discovery order, newest first. Existing rows do not shuffle as traffic arrives. The highlighted flow remains selected when new rows appear above it.
 - A dim row has not produced a packet in the last 15 seconds. It remains visible until its last packet is more than 24 hours old.
 - Npcap is separately licensed and is not redistributed with this project. Review its license if you use it on many Windows systems or distribute an installer.
 

@@ -1,7 +1,8 @@
 use std::{
     borrow::Cow,
+    collections::{HashMap, VecDeque},
     fs::File,
-    io::Write,
+    io::{BufWriter, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
@@ -29,8 +30,24 @@ use crate::{
     packet::{LocalIdentity, decode_packet},
 };
 
-const METADATA_SNAPLEN: i32 = 512;
 const FULL_SNAPLEN: i32 = 65_535;
+pub const DEFAULT_FLOW_BUFFER_MIB: usize = 1;
+pub const DEFAULT_TOTAL_BUFFER_MIB: usize = 256;
+pub const MIB: usize = 1024 * 1024;
+
+/// A full packet and the normalized event derived from it.
+///
+/// The dashboard, retrospective buffer, and explicit row capture all consume
+/// this same object. This avoids opening a second capture handle after the user
+/// presses `c`, which could otherwise miss short-lived traffic.
+#[derive(Clone, Debug)]
+pub struct CapturedPacket {
+    pub event: PacketEvent,
+    pub datalink: i32,
+    pub timestamp: Duration,
+    pub original_len: u32,
+    pub data: Vec<u8>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
@@ -132,7 +149,7 @@ pub struct CaptureWorker {
 }
 
 impl CaptureWorker {
-    pub fn start(device: DeviceInfo, local: LocalIdentity, sender: Sender<PacketEvent>) -> Self {
+    pub fn start(device: DeviceInfo, local: LocalIdentity, sender: Sender<CapturedPacket>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SharedStats::default());
         let interface = device.name.clone();
@@ -142,7 +159,7 @@ impl CaptureWorker {
         let join = thread::Builder::new()
             .name(format!("capture-{interface}"))
             .spawn(move || {
-                let mut capture = match open_capture(&device.name, METADATA_SNAPLEN) {
+                let mut capture = match open_capture(&device.name, FULL_SNAPLEN) {
                     Ok(capture) => capture,
                     Err(error) => {
                         thread_stats.set_error(error);
@@ -166,11 +183,21 @@ impl CaptureWorker {
                                 packet.data,
                                 &local,
                             );
+                            let captured = CapturedPacket {
+                                event,
+                                datalink,
+                                timestamp: timeval_to_duration(
+                                    packet.header.ts.tv_sec,
+                                    packet.header.ts.tv_usec,
+                                ),
+                                original_len: packet.header.len,
+                                data: packet.data.to_vec(),
+                            };
                             thread_stats.packets.fetch_add(1, Ordering::Relaxed);
                             thread_stats
                                 .bytes
                                 .fetch_add(u64::from(packet.header.len), Ordering::Relaxed);
-                            if sender.try_send(event).is_err() {
+                            if sender.try_send(captured).is_err() {
                                 thread_stats.user_dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -245,16 +272,178 @@ fn open_capture(name: &str, snaplen: i32) -> Result<Capture<Active>, String> {
         })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BufferLimits {
+    pub per_flow_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Default for BufferLimits {
+    fn default() -> Self {
+        Self {
+            per_flow_bytes: DEFAULT_FLOW_BUFFER_MIB * MIB,
+            total_bytes: DEFAULT_TOTAL_BUFFER_MIB * MIB,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BufferStats {
+    pub packets: usize,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct FlowBuffer {
+    packets: VecDeque<CapturedPacket>,
+    bytes: usize,
+    last_sequence: u64,
+}
+
+/// Byte-bounded, in-memory retrospective packet storage.
+///
+/// Each flow retains its newest complete packets up to `per_flow_bytes`. If
+/// all flow buffers reach the global cap, the least-recently-updated flow
+/// buffer is evicted as one unit. This keeps both payload memory and eviction
+/// bookkeeping strictly bounded.
+#[derive(Debug)]
+pub struct PacketBuffer {
+    limits: BufferLimits,
+    flows: HashMap<FlowKey, FlowBuffer>,
+    total_packets: usize,
+    total_bytes: usize,
+    next_sequence: u64,
+    evicted_flows: u64,
+}
+
+impl PacketBuffer {
+    pub fn new(limits: BufferLimits) -> Self {
+        Self {
+            limits,
+            flows: HashMap::new(),
+            total_packets: 0,
+            total_bytes: 0,
+            next_sequence: 0,
+            evicted_flows: 0,
+        }
+    }
+
+    pub fn record(&mut self, packet: CapturedPacket) {
+        let packet_bytes = packet.data.len();
+        if packet_bytes == 0
+            || packet_bytes > self.limits.per_flow_bytes
+            || packet_bytes > self.limits.total_bytes
+        {
+            return;
+        }
+        let key = packet.event.key.clone();
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+
+        let flow = self.flows.entry(key.clone()).or_default();
+        flow.packets.push_back(packet);
+        flow.bytes += packet_bytes;
+        flow.last_sequence = sequence;
+        self.total_packets += 1;
+        self.total_bytes += packet_bytes;
+
+        while self
+            .flows
+            .get(&key)
+            .is_some_and(|flow| flow.bytes > self.limits.per_flow_bytes)
+        {
+            self.remove_oldest_packet(&key);
+        }
+        while self.total_bytes > self.limits.total_bytes {
+            let Some(victim) = self
+                .flows
+                .iter()
+                .min_by_key(|(_, flow)| flow.last_sequence)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove_flow(&victim);
+            self.evicted_flows = self.evicted_flows.saturating_add(1);
+        }
+    }
+
+    pub fn snapshot(&self, key: &FlowKey) -> Vec<CapturedPacket> {
+        self.flows
+            .get(key)
+            .map(|flow| flow.packets.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn flow_stats(&self, key: &FlowKey) -> BufferStats {
+        self.flows
+            .get(key)
+            .map_or(BufferStats::default(), |flow| BufferStats {
+                packets: flow.packets.len(),
+                bytes: flow.bytes,
+            })
+    }
+
+    pub fn total_stats(&self) -> BufferStats {
+        BufferStats {
+            packets: self.total_packets,
+            bytes: self.total_bytes,
+        }
+    }
+
+    pub fn limits(&self) -> BufferLimits {
+        self.limits
+    }
+
+    pub fn evicted_flows(&self) -> u64 {
+        self.evicted_flows
+    }
+
+    fn remove_oldest_packet(&mut self, key: &FlowKey) {
+        let Some(flow) = self.flows.get_mut(key) else {
+            return;
+        };
+        if let Some(packet) = flow.packets.pop_front() {
+            flow.bytes -= packet.data.len();
+            self.total_bytes -= packet.data.len();
+            self.total_packets -= 1;
+        }
+        if flow.packets.is_empty() {
+            self.flows.remove(key);
+        }
+    }
+
+    fn remove_flow(&mut self, key: &FlowKey) {
+        if let Some(flow) = self.flows.remove(key) {
+            self.total_bytes -= flow.bytes;
+            self.total_packets -= flow.packets.len();
+        }
+    }
+}
+
+type RowWriter = PcapNgWriter<BufWriter<File>>;
+
 pub struct RowCapture {
     pub key: FlowKey,
     pub path: PathBuf,
-    stop: Arc<AtomicBool>,
-    stats: Arc<SharedStats>,
-    join: Option<JoinHandle<()>>,
+    writer: Option<RowWriter>,
+    stats: CaptureStats,
+    buffered_packets: u64,
+    buffered_bytes: u64,
 }
 
 impl RowCapture {
-    pub fn start(key: FlowKey, local: LocalIdentity, captures_dir: &Path) -> Result<Self, String> {
+    pub fn start(
+        key: FlowKey,
+        captures_dir: &Path,
+        buffered: &[CapturedPacket],
+    ) -> Result<Self, String> {
+        if buffered.is_empty() {
+            return Err(
+                "No buffered packets remain for this flow. It may predate this run or its buffer may have been evicted."
+                    .to_owned(),
+            );
+        }
         std::fs::create_dir_all(captures_dir).map_err(|error| {
             format!(
                 "could not create capture directory {}: {error}",
@@ -262,67 +451,84 @@ impl RowCapture {
             )
         })?;
         let path = captures_dir.join(capture_filename(&key));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(SharedStats::default());
-        let thread_stop = Arc::clone(&stop);
-        let thread_stats = Arc::clone(&stats);
-        let thread_key = key.clone();
-        let thread_path = path.clone();
-        let join = thread::Builder::new()
-            .name("row-pcapng".to_owned())
-            .spawn(move || {
-                if let Err(error) = capture_row(
-                    &thread_key,
-                    &local,
-                    &thread_path,
-                    &thread_stop,
-                    &thread_stats,
-                ) {
-                    thread_stats.set_error(error);
-                }
-            })
-            .map_err(|error| format!("could not start per-row capture: {error}"))?;
+        let result = Self::create(key, path.clone(), buffered);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    fn create(key: FlowKey, path: PathBuf, buffered: &[CapturedPacket]) -> Result<Self, String> {
+        let datalink = buffered[0].datalink;
+        if buffered
+            .iter()
+            .any(|packet| packet.event.key != key || packet.datalink != datalink)
+        {
+            return Err("buffered capture contained inconsistent flow metadata".to_owned());
+        }
+        let file = File::create(&path)
+            .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+        let mut writer = new_pcapng_writer(BufWriter::new(file), datalink)?;
+        let mut stats = CaptureStats::default();
+        for packet in buffered {
+            write_captured_packet(&mut writer, packet, &path)?;
+            stats.packets = stats.packets.saturating_add(1);
+            stats.bytes = stats.bytes.saturating_add(u64::from(packet.original_len));
+        }
         Ok(Self {
             key,
             path,
-            stop,
+            writer: Some(writer),
             stats,
-            join: Some(join),
+            buffered_packets: buffered.len() as u64,
+            buffered_bytes: buffered
+                .iter()
+                .map(|packet| u64::from(packet.original_len))
+                .sum(),
         })
     }
 
-    pub fn stats(&self) -> CaptureStats {
-        self.stats.snapshot()
+    pub fn record(&mut self, packet: &CapturedPacket) -> Result<(), String> {
+        if packet.event.key != self.key {
+            return Ok(());
+        }
+        let Some(writer) = &mut self.writer else {
+            return Ok(());
+        };
+        if let Err(error) = write_captured_packet(writer, packet, &self.path) {
+            self.stats.error = Some(error.clone());
+            self.writer = None;
+            return Err(error);
+        }
+        self.stats.packets = self.stats.packets.saturating_add(1);
+        self.stats.bytes = self
+            .stats
+            .bytes
+            .saturating_add(u64::from(packet.original_len));
+        Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-            mark_empty_capture(&self.path, &self.stats);
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        let mut file = writer.into_inner();
+        if let Err(error) = file.flush() {
+            self.stats.error = Some(format!("could not finish {}: {error}", self.path.display()));
         }
     }
 
-    pub fn is_running(&self) -> bool {
-        self.join.as_ref().is_some_and(|join| !join.is_finished())
-            && !self.stop.load(Ordering::Relaxed)
+    pub fn stats(&self) -> CaptureStats {
+        self.stats.clone()
     }
-}
 
-fn mark_empty_capture(path: &Path, stats: &SharedStats) {
-    let snapshot = stats.snapshot();
-    if snapshot.packets != 0 {
-        return;
+    pub fn buffered_stats(&self) -> (u64, u64) {
+        (self.buffered_packets, self.buffered_bytes)
     }
-    let removed = std::fs::remove_file(path).is_ok();
-    let reason = snapshot
-        .error
-        .unwrap_or_else(|| "no packets matched the selected flow after capture started".to_owned());
-    stats.set_error(if removed {
-        format!("{reason}; the empty capture file was removed")
-    } else {
-        reason
-    });
+
+    pub fn is_running(&self) -> bool {
+        self.writer.is_some()
+    }
 }
 
 impl Drop for RowCapture {
@@ -331,73 +537,13 @@ impl Drop for RowCapture {
     }
 }
 
-fn capture_row(
-    key: &FlowKey,
-    local: &LocalIdentity,
+fn write_captured_packet(
+    writer: &mut RowWriter,
+    packet: &CapturedPacket,
     path: &Path,
-    stop: &AtomicBool,
-    stats: &SharedStats,
 ) -> Result<(), String> {
-    let mut capture = open_capture(&key.interface, FULL_SNAPLEN)?;
-    let datalink = capture.get_datalink().0;
-    let file = File::create(path)
-        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
-    let mut writer = new_pcapng_writer(file, datalink)?;
-    let mut last_stats = Instant::now();
-
-    while !stop.load(Ordering::Relaxed) {
-        match capture.next_packet() {
-            Ok(packet) => {
-                let seconds = u64::try_from(packet.header.ts.tv_sec.max(0)).unwrap_or_default();
-                let micros =
-                    u32::try_from(packet.header.ts.tv_usec.clamp(0, 999_999)).unwrap_or_default();
-                let timestamp_ms = timeval_to_millis(seconds as i64, i64::from(micros));
-                let event = decode_packet(
-                    &key.interface,
-                    datalink,
-                    timestamp_ms,
-                    u64::from(packet.header.len),
-                    packet.data,
-                    local,
-                );
-                if event.key == *key {
-                    write_pcapng_packet(
-                        &mut writer,
-                        Duration::new(seconds, micros * 1_000),
-                        packet.header.len,
-                        packet.data,
-                    )
-                    .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-                    stats.packets.fetch_add(1, Ordering::Relaxed);
-                    stats
-                        .bytes
-                        .fetch_add(u64::from(packet.header.len), Ordering::Relaxed);
-                }
-            }
-            Err(PcapError::TimeoutExpired) => {}
-            Err(error) => return Err(format!("per-row capture failed: {error}")),
-        }
-        if last_stats.elapsed() >= Duration::from_secs(1) {
-            if let Ok(pcap_stats) = capture.stats() {
-                stats
-                    .kernel_dropped
-                    .store(u64::from(pcap_stats.dropped), Ordering::Relaxed);
-                stats
-                    .interface_dropped
-                    .store(u64::from(pcap_stats.if_dropped), Ordering::Relaxed);
-            }
-            last_stats = Instant::now();
-        }
-    }
-    if let Ok(pcap_stats) = capture.stats() {
-        stats
-            .kernel_dropped
-            .store(u64::from(pcap_stats.dropped), Ordering::Relaxed);
-        stats
-            .interface_dropped
-            .store(u64::from(pcap_stats.if_dropped), Ordering::Relaxed);
-    }
-    Ok(())
+    write_pcapng_packet(writer, packet.timestamp, packet.original_len, &packet.data)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 fn new_pcapng_writer<W: Write>(writer: W, datalink: i32) -> Result<PcapNgWriter<W>, String> {
@@ -439,6 +585,12 @@ fn timeval_to_millis(seconds: impl Into<i64>, microseconds: impl Into<i64>) -> i
         .saturating_add(microseconds.div_euclid(1_000))
 }
 
+fn timeval_to_duration(seconds: impl Into<i64>, microseconds: impl Into<i64>) -> Duration {
+    let seconds = seconds.into().max(0) as u64;
+    let microseconds = microseconds.into().clamp(0, 999_999) as u32;
+    Duration::new(seconds, microseconds * 1_000)
+}
+
 fn capture_filename(key: &FlowKey) -> String {
     let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let remote = sanitize_filename(&key.remote_address.to_string());
@@ -470,6 +622,7 @@ mod tests {
     use pcap_file::pcapng::{Block, PcapNgReader};
 
     use super::*;
+    use crate::model::{Address, Direction, PacketEvent, Protocol, TransferDirection};
 
     #[test]
     fn generated_pcapng_is_readable() {
@@ -490,17 +643,96 @@ mod tests {
     }
 
     #[test]
-    fn empty_capture_is_removed_and_reported() {
+    fn per_flow_ring_keeps_the_newest_complete_packets() {
+        let key = test_key("198.51.100.1");
+        let mut buffer = PacketBuffer::new(BufferLimits {
+            per_flow_bytes: 8,
+            total_bytes: 32,
+        });
+        buffer.record(test_packet(key.clone(), 1, &[1, 1, 1, 1]));
+        buffer.record(test_packet(key.clone(), 2, &[2, 2, 2, 2]));
+        buffer.record(test_packet(key.clone(), 3, &[3, 3, 3, 3]));
+
+        let packets = buffer.snapshot(&key);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].data, [2, 2, 2, 2]);
+        assert_eq!(packets[1].data, [3, 3, 3, 3]);
+        assert_eq!(buffer.total_stats().bytes, 8);
+    }
+
+    #[test]
+    fn global_limit_evicts_the_least_recently_updated_flow() {
+        let old = test_key("198.51.100.1");
+        let new = test_key("203.0.113.2");
+        let mut buffer = PacketBuffer::new(BufferLimits {
+            per_flow_bytes: 8,
+            total_bytes: 8,
+        });
+        buffer.record(test_packet(old.clone(), 1, &[1, 1, 1, 1]));
+        buffer.record(test_packet(new.clone(), 2, &[2, 2, 2, 2]));
+        buffer.record(test_packet(new.clone(), 3, &[3, 3, 3, 3]));
+
+        assert!(buffer.snapshot(&old).is_empty());
+        assert_eq!(buffer.snapshot(&new).len(), 2);
+        assert_eq!(buffer.evicted_flows(), 1);
+        assert_eq!(buffer.total_stats().bytes, 8);
+    }
+
+    #[test]
+    fn row_capture_writes_buffered_history_then_live_packets() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("empty.pcapng");
-        std::fs::write(&path, [0u8; 48]).unwrap();
-        let stats = SharedStats::default();
+        let key = test_key("198.51.100.1");
+        let buffered = vec![
+            test_packet(key.clone(), 1, &[1, 2, 3, 4]),
+            test_packet(key.clone(), 2, &[5, 6, 7, 8]),
+        ];
+        let mut capture = RowCapture::start(key.clone(), directory.path(), &buffered).unwrap();
+        capture
+            .record(&test_packet(key, 3, &[9, 10, 11, 12]))
+            .unwrap();
+        capture.stop();
 
-        mark_empty_capture(&path, &stats);
+        assert_eq!(capture.stats().packets, 3);
+        assert_eq!(capture.buffered_stats().0, 2);
+        let file = File::open(&capture.path).unwrap();
+        let mut reader = PcapNgReader::new(file).unwrap();
+        let mut packets = Vec::new();
+        while let Some(block) = reader.next_block() {
+            if let Block::EnhancedPacket(packet) = block.unwrap() {
+                packets.push(packet.data.into_owned());
+            }
+        }
+        assert_eq!(
+            packets,
+            vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9, 10, 11, 12]]
+        );
+    }
 
-        assert!(!path.exists());
-        let error = stats.snapshot().error.unwrap();
-        assert!(error.contains("no packets matched"));
-        assert!(error.contains("empty capture file was removed"));
+    fn test_key(remote: &str) -> FlowKey {
+        FlowKey {
+            interface: "test0".to_owned(),
+            protocol: Protocol::Tcp,
+            local_address: Address::Ip("192.0.2.1".parse().unwrap()),
+            local_port: Some(50_000),
+            remote_address: Address::Ip(remote.parse().unwrap()),
+            remote_port: Some(443),
+        }
+    }
+
+    fn test_packet(key: FlowKey, timestamp_ms: u64, data: &[u8]) -> CapturedPacket {
+        CapturedPacket {
+            event: PacketEvent {
+                key,
+                direction: Direction::Outbound,
+                transfer: TransferDirection::Tx,
+                timestamp_ms: timestamp_ms as i64,
+                wire_len: data.len() as u64,
+                dns_names: Vec::new(),
+            },
+            datalink: 1,
+            timestamp: Duration::from_millis(timestamp_ms),
+            original_len: data.len() as u32,
+            data: data.to_vec(),
+        }
     }
 }

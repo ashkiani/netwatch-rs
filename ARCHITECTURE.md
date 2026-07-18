@@ -6,17 +6,21 @@ This document records the decisions that should remain true as `netwatch-rs` gro
 
 ```mermaid
 flowchart TD
-    A["Selected pcap interfaces"] -->|"512-byte metadata sample + wire length"| B["Link, IP, and transport decoder"]
-    B --> C["Bounded event channel"]
+    A["Selected pcap interfaces"] -->|"One full packet stream"| B["Link, IP, and transport decoder"]
+    B --> C["Bounded packet channel"]
     C --> D["Bidirectional flow table"]
+    C --> J["Bounded per-flow memory rings"]
     E["DNS and process enrichment"] --> D
     D --> F["Second and minute buckets"]
     F --> G["SQLite history"]
     D --> H["Immutable flow views"]
     H --> I["Terminal UI"]
+    J -->|"c: history then live packets"| K["Selected-flow PCAPNG"]
 ```
 
-The selected-row recorder is deliberately separate. Pressing `c` opens a second full-snaplen capture handle on that row's interface, decodes packets using the same normalizer, and writes only exact `FlowKey` matches to PCAPNG. The dashboard's metadata pipeline never needs to retain payloads.
+There is no second capture handle. The main capture workers acquire complete packets once. The UI thread processes them in sequence: append to an active selected-row writer, update flow accounting, then retain the packet in its flow ring. Pressing `c` synchronously writes a snapshot of the selected ring before subsequent matching packets can be appended, so the history/live boundary has neither a gap nor duplicate packets.
+
+Each flow ring discards its oldest complete packets when it reaches the configured per-flow byte limit. Total payload memory is also bounded. If the global limit is exceeded, the least-recently-updated flow ring is evicted as a unit. Buffer state is intentionally not persisted.
 
 ## Invariants
 
@@ -27,11 +31,12 @@ The selected-row recorder is deliberately separate. Pressing `c` opens a second 
 5. Byte counters use the capture header's original packet length, not the truncated metadata buffer length.
 6. TX and RX stay separate. A packet whose endpoints are both local increments both; an unclassified packet increments `other`.
 7. Capture workers never block waiting for the UI. A bounded queue protects memory, and overflow is reported.
-8. Full payload is written only after an explicit per-row capture command.
+8. Full payload is retained only in bounded memory until an explicit per-row capture command writes matching packets to disk.
 9. Persistent history is bounded to 24 hours and is updated transactionally.
 10. The core library has no terminal dependency in its public model, allowing another frontend later.
-11. Every flow receives an immutable discovery order. Ordinary traffic updates never move rows in the default UI order.
-12. Windows starts through a dependency-free launcher that locates Npcap before starting the linked monitor process.
+11. Default discovery ordering is newest-first, but a flow's discovery order never changes as traffic arrives.
+12. UI selection is restored by `FlowKey`, never by a row index that may have moved.
+13. Windows starts through a dependency-free launcher that locates Npcap before starting the linked monitor process.
 
 ## Decoder coverage
 
