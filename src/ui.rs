@@ -1,0 +1,855 @@
+use std::{
+    cmp::Reverse,
+    io::{self, Stdout},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use chrono::{Local, TimeZone};
+use crossbeam_channel::{Receiver, bounded};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use netwatch_rs::{
+    capture::{CaptureWorker, DeviceInfo, RowCapture, list_devices},
+    enrichment::{ProcessResolver, local_mac_addresses},
+    flow::{FlowTable, FlowView},
+    model::{PacketEvent, display_port},
+    packet::LocalIdentity,
+    persistence::Database,
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction as LayoutDirection, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
+};
+
+const HISTORY_SECONDS: i64 = 24 * 60 * 60;
+
+type Tui = Terminal<CrosstermBackend<Stdout>>;
+
+pub fn run(data_dir: &Path) -> Result<(), String> {
+    let devices = list_devices()?;
+    if devices.is_empty() {
+        return Err("no packet-capture interfaces were found".to_owned());
+    }
+    let mut terminal = TerminalSession::new()?;
+    let mut app = App::new(devices, data_dir)?;
+    let result = app.run(terminal.terminal_mut());
+    app.shutdown();
+    result
+}
+
+struct TerminalSession {
+    terminal: Tui,
+}
+
+impl TerminalSession {
+    fn new() -> Result<Self, String> {
+        enable_raw_mode()
+            .map_err(|error| format!("could not enable terminal raw mode: {error}"))?;
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(format!("could not enter alternate screen: {error}"));
+        }
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = match Terminal::new(backend) {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                return Err(format!("could not initialize terminal: {error}"));
+            }
+        };
+        Ok(Self { terminal })
+    }
+
+    fn terminal_mut(&mut self) -> &mut Tui {
+        &mut self.terminal
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Screen {
+    Interfaces,
+    Dashboard,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SortMode {
+    LastSeen,
+    Minute,
+    Hour,
+    Day,
+    Remote,
+}
+
+impl SortMode {
+    fn next(self) -> Self {
+        match self {
+            Self::LastSeen => Self::Minute,
+            Self::Minute => Self::Hour,
+            Self::Hour => Self::Day,
+            Self::Day => Self::Remote,
+            Self::Remote => Self::LastSeen,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LastSeen => "last seen",
+            Self::Minute => "1 minute",
+            Self::Hour => "1 hour",
+            Self::Day => "24 hours",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+struct App {
+    screen: Screen,
+    devices: Vec<DeviceInfo>,
+    checked: Vec<bool>,
+    interface_cursor: usize,
+    local_identity: Option<LocalIdentity>,
+    receiver: Option<Receiver<PacketEvent>>,
+    workers: Vec<CaptureWorker>,
+    row_capture: Option<RowCapture>,
+    flow_table: FlowTable,
+    database: Database,
+    process_resolver: ProcessResolver,
+    views: Vec<FlowView>,
+    table_state: TableState,
+    filter: String,
+    editing_filter: bool,
+    sort_mode: SortMode,
+    data_dir: PathBuf,
+    status: String,
+    last_enrichment: Instant,
+    last_flush: Instant,
+}
+
+impl App {
+    fn new(devices: Vec<DeviceInfo>, data_dir: &Path) -> Result<Self, String> {
+        let checked = devices.iter().map(|device| device.is_default).collect();
+        let database = Database::open(&data_dir.join("netwatch.db"))?;
+        let now_ms = Local::now().timestamp_millis();
+        let mut flow_table = FlowTable::default();
+        flow_table.restore(
+            database.load(now_ms.div_euclid(1_000) - HISTORY_SECONDS)?,
+            now_ms,
+        );
+        let mut app = Self {
+            screen: Screen::Interfaces,
+            devices,
+            checked,
+            interface_cursor: 0,
+            local_identity: None,
+            receiver: None,
+            workers: Vec::new(),
+            row_capture: None,
+            flow_table,
+            database,
+            process_resolver: ProcessResolver::default(),
+            views: Vec::new(),
+            table_state: TableState::default().with_selected(Some(0)),
+            filter: String::new(),
+            editing_filter: false,
+            sort_mode: SortMode::LastSeen,
+            data_dir: data_dir.to_owned(),
+            status: "Choose one or more interfaces, then press Enter".to_owned(),
+            last_enrichment: Instant::now(),
+            last_flush: Instant::now(),
+        };
+        if !app.checked.iter().any(|checked| *checked) && !app.checked.is_empty() {
+            app.checked[0] = true;
+        }
+        Ok(app)
+    }
+
+    fn run(&mut self, terminal: &mut Tui) -> Result<(), String> {
+        loop {
+            if self.screen == Screen::Dashboard {
+                self.update();
+            }
+            terminal
+                .draw(|frame| self.render(frame))
+                .map_err(|error| format!("could not draw terminal UI: {error}"))?;
+            if event::poll(Duration::from_millis(75))
+                .map_err(|error| format!("could not poll terminal: {error}"))?
+            {
+                let event = event::read()
+                    .map_err(|error| format!("could not read terminal event: {error}"))?;
+                if let Event::Key(key) = event
+                    && self.handle_key(key)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn start_monitoring(&mut self) -> Result<(), String> {
+        let selected: Vec<DeviceInfo> = self
+            .devices
+            .iter()
+            .zip(&self.checked)
+            .filter(|(_, checked)| **checked)
+            .map(|(device, _)| device.clone())
+            .collect();
+        if selected.is_empty() {
+            self.status = "Select at least one interface".to_owned();
+            return Ok(());
+        }
+        let ips = selected
+            .iter()
+            .flat_map(|device| device.addresses.iter().copied())
+            .collect::<Vec<_>>();
+        let identity = LocalIdentity::new(ips, local_mac_addresses());
+        let (sender, receiver) = bounded(32_768);
+        self.workers = selected
+            .into_iter()
+            .map(|device| CaptureWorker::start(device, identity.clone(), sender.clone()))
+            .collect();
+        drop(sender);
+        self.local_identity = Some(identity);
+        self.receiver = Some(receiver);
+        self.screen = Screen::Dashboard;
+        self.status = "Monitoring started".to_owned();
+        Ok(())
+    }
+
+    fn update(&mut self) {
+        if let Some(receiver) = &self.receiver {
+            for event in receiver.try_iter().take(20_000) {
+                self.flow_table.record(event);
+            }
+        }
+        if self.last_enrichment.elapsed() >= Duration::from_secs(2) {
+            match self.process_resolver.snapshot() {
+                Ok(snapshot) => self.flow_table.apply_processes(&snapshot),
+                Err(error) => self.status = error,
+            }
+            self.last_enrichment = Instant::now();
+        }
+        if self.last_flush.elapsed() >= Duration::from_secs(15) {
+            if let Err(error) = self.flush_history(false) {
+                self.status = error;
+            }
+            self.last_flush = Instant::now();
+        }
+        let now_ms = Local::now().timestamp_millis();
+        self.views = self.flow_table.views(now_ms);
+        self.views.retain(|view| view.matches_filter(&self.filter));
+        match self.sort_mode {
+            SortMode::LastSeen => self.views.sort_by_key(|view| Reverse(view.last_seen_ms)),
+            SortMode::Minute => self
+                .views
+                .sort_by_key(|view| Reverse(view.minute.total_bytes())),
+            SortMode::Hour => self
+                .views
+                .sort_by_key(|view| Reverse(view.hour.total_bytes())),
+            SortMode::Day => self
+                .views
+                .sort_by_key(|view| Reverse(view.day.total_bytes())),
+            SortMode::Remote => self
+                .views
+                .sort_by_key(|view| view.key.remote_address.to_string()),
+        }
+        let selected = self.table_state.selected().unwrap_or_default();
+        self.table_state
+            .select((!self.views.is_empty()).then_some(selected.min(self.views.len() - 1)));
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Result<bool, String> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(false);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Ok(true);
+        }
+        if self.screen == Screen::Interfaces {
+            return self.handle_interface_key(key);
+        }
+        if self.editing_filter {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.editing_filter = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter.push(character)
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Ok(true),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.select_previous();
+                Ok(false)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.select_next();
+                Ok(false)
+            }
+            KeyCode::Char('f') | KeyCode::Char('/') => {
+                self.editing_filter = true;
+                Ok(false)
+            }
+            KeyCode::Char('s') => {
+                self.sort_mode = self.sort_mode.next();
+                self.status = format!("Sorted by {}", self.sort_mode.label());
+                Ok(false)
+            }
+            KeyCode::Char('c') => {
+                self.start_row_capture();
+                Ok(false)
+            }
+            KeyCode::Char('x') => {
+                self.stop_row_capture();
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn handle_interface_key(&mut self, key: KeyEvent) -> Result<bool, String> {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Ok(true),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.interface_cursor = self.interface_cursor.saturating_sub(1);
+                Ok(false)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.interface_cursor =
+                    (self.interface_cursor + 1).min(self.devices.len().saturating_sub(1));
+                Ok(false)
+            }
+            KeyCode::Char(' ') => {
+                if let Some(checked) = self.checked.get_mut(self.interface_cursor) {
+                    *checked = !*checked;
+                }
+                Ok(false)
+            }
+            KeyCode::Enter => {
+                self.start_monitoring()?;
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn select_previous(&mut self) {
+        let current = self.table_state.selected().unwrap_or_default();
+        self.table_state.select(Some(current.saturating_sub(1)));
+    }
+
+    fn select_next(&mut self) {
+        if self.views.is_empty() {
+            return;
+        }
+        let current = self.table_state.selected().unwrap_or_default();
+        self.table_state
+            .select(Some((current + 1).min(self.views.len() - 1)));
+    }
+
+    fn start_row_capture(&mut self) {
+        if self.row_capture.is_some() {
+            self.status = "A row capture is already active; press x to stop it".to_owned();
+            return;
+        }
+        let Some(view) = self.selected_view() else {
+            self.status = "Select a flow before starting a capture".to_owned();
+            return;
+        };
+        let Some(identity) = self.local_identity.clone() else {
+            return;
+        };
+        match RowCapture::start(view.key.clone(), identity, &self.data_dir.join("captures")) {
+            Ok(capture) => {
+                self.status = format!("Capturing selected row to {}", capture.path.display());
+                self.row_capture = Some(capture);
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn stop_row_capture(&mut self) {
+        let Some(mut capture) = self.row_capture.take() else {
+            self.status = "No per-row capture is active".to_owned();
+            return;
+        };
+        capture.stop();
+        let stats = capture.stats();
+        self.status = stats.error.map_or_else(
+            || {
+                format!(
+                    "Saved {} packets ({}, {} capture drops) to {}",
+                    stats.packets,
+                    human_bytes(stats.bytes),
+                    stats.kernel_dropped + stats.interface_dropped,
+                    capture.path.display()
+                )
+            },
+            |error| format!("Row capture failed: {error}"),
+        );
+    }
+
+    fn selected_view(&self) -> Option<&FlowView> {
+        self.table_state
+            .selected()
+            .and_then(|index| self.views.get(index))
+    }
+
+    fn flush_history(&mut self, all: bool) -> Result<(), String> {
+        if all {
+            self.flow_table.mark_current_buckets_dirty();
+        }
+        let buckets = self.flow_table.take_dirty();
+        let cutoff = Local::now().timestamp() - HISTORY_SECONDS;
+        if let Err(error) = self.database.flush(&buckets, cutoff) {
+            self.flow_table.requeue(&buckets);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.stop_row_capture_if_active();
+        for worker in &mut self.workers {
+            worker.stop();
+        }
+        if let Some(receiver) = &self.receiver {
+            for event in receiver.try_iter() {
+                self.flow_table.record(event);
+            }
+        }
+        let _ = self.flush_history(true);
+    }
+
+    fn stop_row_capture_if_active(&mut self) {
+        if let Some(mut capture) = self.row_capture.take() {
+            capture.stop();
+        }
+    }
+
+    fn render(&mut self, frame: &mut Frame) {
+        match self.screen {
+            Screen::Interfaces => self.render_interfaces(frame),
+            Screen::Dashboard => self.render_dashboard(frame),
+        }
+    }
+
+    fn render_interfaces(&self, frame: &mut Frame) {
+        let area = centered_rect(80, 80, frame.area());
+        let rows = self.devices.iter().enumerate().map(|(index, device)| {
+            let marker = if self.checked[index] { "[x]" } else { "[ ]" };
+            let default = if device.is_default { " (default)" } else { "" };
+            let addresses = device
+                .addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let style = if index == self.interface_cursor {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(marker),
+                Cell::from(format!("{}{default}", device.name)),
+                Cell::from(device.description.clone().unwrap_or_default()),
+                Cell::from(addresses),
+            ])
+            .style(style)
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(4),
+                Constraint::Percentage(25),
+                Constraint::Percentage(30),
+                Constraint::Percentage(45),
+            ],
+        )
+        .header(
+            Row::new(["", "INTERFACE", "DESCRIPTION", "ADDRESSES"]).style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .block(
+            Block::default()
+                .title(" netwatch-rs · choose capture interfaces ")
+                .borders(Borders::ALL),
+        );
+        frame.render_widget(table, area);
+        let help = Rect::new(area.x, area.bottom().saturating_add(1), area.width, 1);
+        frame.render_widget(
+            Paragraph::new("↑/↓ move · Space toggle · Enter start · q quit")
+                .style(Style::default().fg(Color::DarkGray)),
+            help,
+        );
+    }
+
+    fn render_dashboard(&mut self, frame: &mut Frame) {
+        let chunks = Layout::default()
+            .direction(LayoutDirection::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(7),
+                Constraint::Length(2),
+            ])
+            .split(frame.area());
+        self.render_status(frame, chunks[0]);
+        self.render_flow_table(frame, chunks[1]);
+        self.render_details(frame, chunks[2]);
+        self.render_footer(frame, chunks[3]);
+    }
+
+    fn render_status(&self, frame: &mut Frame, area: Rect) {
+        let mut packets = 0u64;
+        let mut bytes = 0u64;
+        let mut dropped = 0u64;
+        let mut interfaces = Vec::new();
+        let mut errors = Vec::new();
+        for worker in &self.workers {
+            let stats = worker.stats();
+            packets += stats.packets;
+            bytes += stats.bytes;
+            dropped += stats.user_dropped + stats.kernel_dropped + stats.interface_dropped;
+            interfaces.push(worker.interface());
+            if let Some(error) = stats.error {
+                errors.push(error);
+            }
+        }
+        let title = format!(
+            " netwatch-rs · {} · {} packets · {} · {} dropped ",
+            interfaces.join(", "),
+            packets,
+            human_bytes(bytes),
+            dropped
+        );
+        let message = if errors.is_empty() {
+            self.status.clone()
+        } else {
+            errors.join(" | ")
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .block(Block::default().title(title).borders(Borders::ALL))
+                .style(if dropped > 0 || !errors.is_empty() {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::Green)
+                }),
+            area,
+        );
+    }
+
+    fn render_flow_table(&mut self, frame: &mut Frame, area: Rect) {
+        let wide = area.width >= 150;
+        let medium = area.width >= 100;
+        let header_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        let (headers, widths): (Vec<&str>, Vec<Constraint>) = if wide {
+            (
+                vec![
+                    "DIR",
+                    "PROTO",
+                    "PROCESS",
+                    "HOSTNAME",
+                    "REMOTE IP",
+                    "LPORT",
+                    "RPORT",
+                    "FIRST",
+                    "LAST",
+                    "1m TX",
+                    "1m RX",
+                    "1h TX",
+                    "1h RX",
+                    "24h TX",
+                    "24h RX",
+                ],
+                vec![6, 7, 14, 20, 23, 6, 6, 9, 9, 9, 9, 9, 9, 9, 9]
+                    .into_iter()
+                    .map(Constraint::Length)
+                    .collect(),
+            )
+        } else if medium {
+            (
+                vec![
+                    "DIR",
+                    "PROTO",
+                    "PROCESS",
+                    "HOST / REMOTE",
+                    "LPORT",
+                    "RPORT",
+                    "LAST",
+                    "1m TX",
+                    "1m RX",
+                    "1h TX",
+                    "1h RX",
+                ],
+                vec![6, 7, 14, 30, 6, 6, 9, 9, 9, 9, 9]
+                    .into_iter()
+                    .map(Constraint::Length)
+                    .collect(),
+            )
+        } else {
+            (
+                vec![
+                    "DIR",
+                    "PROTO",
+                    "HOST / REMOTE",
+                    "RPORT",
+                    "LAST",
+                    "1m TX",
+                    "1m RX",
+                ],
+                vec![6, 7, 28, 6, 9, 9, 9]
+                    .into_iter()
+                    .map(Constraint::Length)
+                    .collect(),
+            )
+        };
+        let rows = self.views.iter().map(|view| {
+            let host = view
+                .hostname
+                .clone()
+                .unwrap_or_else(|| view.key.remote_address.to_string());
+            let process = view.process.as_deref().unwrap_or("-");
+            let process = view
+                .pid
+                .map_or_else(|| process.to_owned(), |pid| format!("{process} ({pid})"));
+            let values = if wide {
+                vec![
+                    view.direction.glyph().to_owned(),
+                    view.key.protocol.to_string(),
+                    process,
+                    view.hostname.clone().unwrap_or_else(|| "-".to_owned()),
+                    view.key.remote_address.to_string(),
+                    display_port(view.key.local_port),
+                    display_port(view.key.remote_port),
+                    format_time(view.first_seen_ms),
+                    format_time(view.last_seen_ms),
+                    human_bytes(view.minute.tx_bytes),
+                    human_bytes(view.minute.rx_bytes),
+                    human_bytes(view.hour.tx_bytes),
+                    human_bytes(view.hour.rx_bytes),
+                    human_bytes(view.day.tx_bytes),
+                    human_bytes(view.day.rx_bytes),
+                ]
+            } else if medium {
+                vec![
+                    view.direction.glyph().to_owned(),
+                    view.key.protocol.to_string(),
+                    process,
+                    host,
+                    display_port(view.key.local_port),
+                    display_port(view.key.remote_port),
+                    format_time(view.last_seen_ms),
+                    human_bytes(view.minute.tx_bytes),
+                    human_bytes(view.minute.rx_bytes),
+                    human_bytes(view.hour.tx_bytes),
+                    human_bytes(view.hour.rx_bytes),
+                ]
+            } else {
+                vec![
+                    view.direction.glyph().to_owned(),
+                    view.key.protocol.to_string(),
+                    host,
+                    display_port(view.key.remote_port),
+                    format_time(view.last_seen_ms),
+                    human_bytes(view.minute.tx_bytes),
+                    human_bytes(view.minute.rx_bytes),
+                ]
+            };
+            Row::new(values).style(match view.direction {
+                netwatch_rs::model::Direction::Outbound => Style::default().fg(Color::Cyan),
+                netwatch_rs::model::Direction::Inbound => Style::default().fg(Color::Green),
+                netwatch_rs::model::Direction::Bidirectional => Style::default().fg(Color::White),
+                netwatch_rs::model::Direction::Local => Style::default().fg(Color::Magenta),
+                netwatch_rs::model::Direction::Unknown => Style::default().fg(Color::DarkGray),
+            })
+        });
+        let title = format!(
+            " flows: {} · sort: {} · filter: {} ",
+            self.views.len(),
+            self.sort_mode.label(),
+            if self.filter.is_empty() {
+                "none"
+            } else {
+                &self.filter
+            }
+        );
+        let table = Table::new(rows, widths)
+            .header(Row::new(headers).style(header_style))
+            .block(Block::default().title(title).borders(Borders::ALL))
+            .row_highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("› ");
+        frame.render_stateful_widget(table, area, &mut self.table_state);
+    }
+
+    fn render_details(&self, frame: &mut Frame, area: Rect) {
+        let lines = if let Some(view) = self.selected_view() {
+            let capture = self.row_capture.as_ref().map_or_else(
+                || "inactive".to_owned(),
+                |capture| {
+                    let stats = capture.stats();
+                    if let Some(error) = stats.error {
+                        format!("ERROR · {error} · {}", capture.path.display())
+                    } else {
+                        format!(
+                            "{} · {} packets · {} · {} drops · {}",
+                            if capture.is_running() {
+                                "ACTIVE"
+                            } else {
+                                "FINISHED"
+                            },
+                            stats.packets,
+                            human_bytes(stats.bytes),
+                            stats.kernel_dropped + stats.interface_dropped,
+                            capture.path.display()
+                        )
+                    }
+                },
+            );
+            vec![
+                Line::from(vec![
+                    Span::styled("Flow  ", Style::default().fg(Color::Yellow)),
+                    Span::raw(format!(
+                        "{}:{}  ⇄  {}:{}  [{} on {}]",
+                        view.key.local_address,
+                        display_port(view.key.local_port),
+                        view.key.remote_address,
+                        display_port(view.key.remote_port),
+                        view.key.protocol,
+                        view.key.interface
+                    )),
+                ]),
+                Line::from(format!(
+                    "Name  {}    Process  {}    PID  {}",
+                    view.hostname.as_deref().unwrap_or("unknown"),
+                    view.process.as_deref().unwrap_or("unknown"),
+                    view.pid
+                        .map_or_else(|| "-".to_owned(), |pid| pid.to_string())
+                )),
+                Line::from(format!(
+                    "1m    TX {} / RX {}    1h TX {} / RX {}    24h TX {} / RX {}",
+                    human_bytes(view.minute.tx_bytes),
+                    human_bytes(view.minute.rx_bytes),
+                    human_bytes(view.hour.tx_bytes),
+                    human_bytes(view.hour.rx_bytes),
+                    human_bytes(view.day.tx_bytes),
+                    human_bytes(view.day.rx_bytes)
+                )),
+                Line::from(format!("Row capture  {capture}")),
+            ]
+        } else {
+            vec![Line::from(
+                "No matching flows yet. Generate some traffic or change the filter.",
+            )]
+        };
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" selected flow ")
+                    .borders(Borders::ALL),
+            ),
+            area,
+        );
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let text = if self.editing_filter {
+            format!("Filter: {}▌  (Enter/Esc finishes)", self.filter)
+        } else {
+            "↑/↓ select · f filter · s sort · c capture selected row · x stop capture · q quit"
+                .to_owned()
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
+            area,
+        );
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(LayoutDirection::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(LayoutDirection::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn format_time(timestamp_ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(timestamp_ms)
+        .single()
+        .map(|value| value.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else if value >= 100.0 {
+        format!("{value:.0}{}", UNITS[unit])
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_byte_counts_compactly() {
+        assert_eq!(human_bytes(999), "999B");
+        assert_eq!(human_bytes(1_536), "1.5KiB");
+    }
+}
