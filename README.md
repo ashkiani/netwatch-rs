@@ -4,6 +4,10 @@ A cross-platform terminal dashboard for seeing the packets that enter and leave 
 
 `netwatch-rs` captures packets from the interfaces you select. It is not limited to the operating system's TCP connection table: IPv4, IPv6, TCP, UDP, ICMP, ICMPv6, ARP, other IP protocols, unknown Ethernet types, and several common capture link formats are represented. A malformed or unfamiliar packet becomes an explicit `DLT/...` or `ETH/...` row instead of disappearing silently.
 
+![netwatch-rs monitoring live network flows on Ubuntu](docs/images/netwatch-rs.png)
+
+For more background, see the [netwatch-rs project page](https://siavash.ashkiani.com/labs/privacy/netwatch-rs/) and the LinkedIn article, [*Watching Every Packet: Seeing What Your Computer Is Talking To*](https://www.linkedin.com/pulse/watching-every-packet-seeing-what-your-computer-talking-ashkiani-rtipe).
+
 > [!NOTE]
 > Version 0.1.0 is the first public release. Treat it as early-stage software: review the limitations below and validate it in your environment before relying on its accounting or captures.
 
